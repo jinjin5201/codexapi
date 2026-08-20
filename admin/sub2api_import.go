@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -226,9 +227,9 @@ func fetchSub2APISummaries(ctx context.Context, baseURL, apiKey string) ([]sub2a
 			Credentials: dataAcc.Credentials,
 		}
 		if dataAcc.Credentials != nil {
-			merged.ChatGPTAccountID = stringFromMap(dataAcc.Credentials, "chatgpt_account_id", "account_id")
-			merged.Email = stringFromMap(dataAcc.Credentials, "email")
-			merged.PlanType = stringFromMap(dataAcc.Credentials, "plan_type")
+			merged.ChatGPTAccountID = sub2apiCredentialString(dataAcc.Credentials, "chatgpt_account_id", "account_id")
+			merged.Email = sub2apiCredentialString(dataAcc.Credentials, "email")
+			merged.PlanType = sub2apiCredentialString(dataAcc.Credentials, "plan_type", "chatgpt_plan_type", "planType")
 		}
 
 		if listAcc, ok := listIndex[listKey{dataAcc.Name, dataAcc.Platform}]; ok {
@@ -301,9 +302,9 @@ func sub2apiAccountToImportToken(a sub2apiAccountInternal) (importToken, bool) {
 	if c == nil {
 		return importToken{}, false
 	}
-	rt := stringFromMap(c, "refresh_token")
-	at := stringFromMap(c, "access_token")
-	st := stringFromMap(c, "session_token", "sessionToken")
+	rt := sub2apiCredentialString(c, "refresh_token", "refreshToken")
+	at := sub2apiCredentialString(c, "access_token", "accessToken")
+	st := sub2apiCredentialString(c, "session_token", "sessionToken")
 	if rt == "" && at == "" && st == "" {
 		return importToken{}, false
 	}
@@ -312,23 +313,80 @@ func sub2apiAccountToImportToken(a sub2apiAccountInternal) (importToken, bool) {
 		sessionToken:          st,
 		accessToken:           at,
 		name:                  a.Name,
-		email:                 a.Email,
-		idToken:               stringFromMap(c, "id_token"),
-		accountID:             stringFromMap(c, "account_id"),
-		chatgptAccountID:      a.ChatGPTAccountID,
-		planType:              a.PlanType,
-		expiresAt:             stringFromMap(c, "expires_at"),
-		codex7DUsedPercent:    stringFromMap(c, "codex_7d_used_percent"),
-		codex7DResetAt:        stringFromMap(c, "codex_7d_reset_at"),
-		codex5HUsedPercent:    stringFromMap(c, "codex_5h_used_percent"),
-		codex5HResetAt:        stringFromMap(c, "codex_5h_reset_at"),
-		codex5HUsageUpdatedAt: stringFromMap(c, "codex_5h_usage_updated_at"),
-		codexUsageUpdatedAt:   stringFromMap(c, "codex_usage_updated_at"),
+		email:                 firstNonEmptySub2API(a.Email, sub2apiNestedString(c, "user", "email")),
+		idToken:               sub2apiCredentialString(c, "id_token", "idToken"),
+		accountID:             firstNonEmptySub2API(
+			 sub2apiCredentialString(c, "account_id"),
+			 sub2apiCredentialString(c, "chatgpt_account_id"),
+			 sub2apiNestedString(c, "account", "id"),
+			 sub2apiNestedString(c, "user", "id"),
+		),
+		chatgptAccountID:      firstNonEmptySub2API(a.ChatGPTAccountID, sub2apiCredentialString(c, "chatgpt_account_id")),
+		planType:              firstNonEmptySub2API(a.PlanType, sub2apiCredentialString(c, "plan_type", "chatgpt_plan_type", "planType")),
+		expiresAt:             sub2apiCredentialString(c, "expires_at", "expires", "expired"),
+		codex7DUsedPercent:    sub2apiCredentialString(c, "codex_7d_used_percent"),
+		codex7DResetAt:        sub2apiCredentialString(c, "codex_7d_reset_at"),
+		codex5HUsedPercent:    sub2apiCredentialString(c, "codex_5h_used_percent"),
+		codex5HResetAt:        sub2apiCredentialString(c, "codex_5h_reset_at"),
+		codex5HUsageUpdatedAt: sub2apiCredentialString(c, "codex_5h_usage_updated_at"),
+		codexUsageUpdatedAt:   sub2apiCredentialString(c, "codex_usage_updated_at"),
 	}
 	if tok.name == "" {
 		tok.name = tok.email
 	}
 	return tok, true
+}
+
+func firstNonEmptySub2API(values ...string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func sub2apiCredentialString(values map[string]interface{}, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := values[key]; ok {
+			if result := scalarString(value); result != "" {
+				return result
+			}
+		}
+	}
+	return ""
+}
+
+func sub2apiNestedString(values map[string]interface{}, parent string, keys ...string) string {
+	nested, ok := values[parent].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	return sub2apiCredentialString(nested, keys...)
+}
+
+func scalarString(value interface{}) string {
+	switch typed := value.(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	case json.Number:
+		return strings.TrimSpace(typed.String())
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(typed), 'f', -1, 32)
+	case int:
+		return strconv.Itoa(typed)
+	case int64:
+		return strconv.FormatInt(typed, 10)
+	case bool:
+		if typed { return "true" }
+	}
+	return ""
+}
+
+func stringFromMap(m map[string]interface{}, keys ...string) string {
+	return sub2apiCredentialString(m, keys...)
 }
 
 // sub2apiFetchAllList 分页拉完整 list（带 status 字段）。
@@ -425,31 +483,6 @@ func normalizeSub2APICreds(rawBaseURL, rawAPIKey string) (string, string, string
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 	return baseURL, apiKey, ""
-}
-
-func stringFromMap(m map[string]interface{}, keys ...string) string {
-	for _, k := range keys {
-		v, ok := m[k]
-		if !ok {
-			continue
-		}
-		switch s := v.(type) {
-		case string:
-			if t := strings.TrimSpace(s); t != "" {
-				return t
-			}
-		case float64:
-			return fmt.Sprintf("%v", s)
-		case int64:
-			return fmt.Sprintf("%d", s)
-		case bool:
-			if s {
-				return "true"
-			}
-			return "false"
-		}
-	}
-	return ""
 }
 
 func truncateString(s string, maxLen int) string {

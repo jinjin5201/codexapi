@@ -1052,6 +1052,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/accounts/:id/restore", h.RestoreAccount)
 	api.DELETE("/accounts/:id/purge", h.PurgeAccount)
 	api.POST("/accounts/:id/refresh", h.RefreshAccount)
+	api.POST("/accounts/:id/recover-429", h.Recover429Account)
 	api.POST("/accounts/:id/enable", h.ToggleAccountEnabled)
 	api.PATCH("/accounts/:id/note", h.UpdateAccountNote)
 	api.POST("/accounts/:id/lock", h.ToggleAccountLock)
@@ -4148,6 +4149,8 @@ func agentIdentityImportTokenFromNode(node *jsonAgentIdentityNode, fallbackName 
 // jsonAccountEntry CLIProxyAPI 凭证 JSON 条目
 type jsonAccountEntry struct {
 	AuthMode              string                 `json:"auth_mode"`
+	// Tokens 是 Codex CLI auth.json 的嵌套凭证容器。
+	Tokens                *jsonAccountTokens     `json:"tokens"`
 	AgentIdentity         *jsonAgentIdentityNode `json:"agent_identity"`
 	AgentRuntimeID        string                 `json:"agent_runtime_id"`
 	AgentPrivateKey       string                 `json:"agent_private_key"`
@@ -4184,6 +4187,19 @@ type jsonAccountUser struct {
 	Email string `json:"email"`
 	ID    string `json:"id"`
 	Name  string `json:"name"`
+}
+
+// jsonAccountTokens 是 Codex auth.json 的 tokens 对象。
+type jsonAccountTokens struct {
+	RefreshToken     string `json:"refresh_token"`
+	SessionToken     string `json:"session_token"`
+	SessionTokenCamel string `json:"sessionToken"`
+	AccessToken      string `json:"access_token"`
+	AccessTokenCamel string `json:"accessToken"`
+	IDToken          string `json:"id_token"`
+	IDTokenCamel     string `json:"idToken"`
+	AccountID        string `json:"account_id"`
+	ChatGPTAccountID string `json:"chatgpt_account_id"`
 }
 
 type jsonAccountAccount struct {
@@ -4409,6 +4425,16 @@ func jsonAccountEntriesToTokens(entries []jsonAccountEntry) []importToken {
 		st := firstNonEmpty(entry.SessionToken, entry.SessionTokenCamel)
 		at := firstNonEmpty(entry.AccessToken, entry.AccessTokenCamel)
 		idTok := firstNonEmpty(entry.IDToken, entry.IDTokenCamel)
+		accountID := entry.AccountID
+		chatGPTAccountID := entry.ChatGPTAccountID
+		if entry.Tokens != nil {
+			rt = firstNonEmpty(rt, entry.Tokens.RefreshToken)
+			st = firstNonEmpty(st, entry.Tokens.SessionToken, entry.Tokens.SessionTokenCamel)
+			at = firstNonEmpty(at, entry.Tokens.AccessToken, entry.Tokens.AccessTokenCamel)
+			idTok = firstNonEmpty(idTok, entry.Tokens.IDToken, entry.Tokens.IDTokenCamel)
+			accountID = firstNonEmpty(accountID, entry.Tokens.AccountID)
+			chatGPTAccountID = firstNonEmpty(chatGPTAccountID, entry.Tokens.ChatGPTAccountID)
+		}
 		email := firstNonEmpty(entry.Email, entry.User.Email)
 		name := firstNonEmpty(entry.Name, entry.User.Name, email)
 		planType := firstNonEmpty(entry.PlanType, entry.PlanTypeCamel, entry.Account.PlanType, entry.Account.PlanTypeCamel)
@@ -4434,8 +4460,8 @@ func jsonAccountEntriesToTokens(entries []jsonAccountEntry) []importToken {
 				name:                  name,
 				email:                 email,
 				idToken:               idTok,
-				accountID:             strings.TrimSpace(entry.AccountID),
-				chatgptAccountID:      firstNonEmpty(entry.ChatGPTAccountID, accID),
+				accountID:             strings.TrimSpace(accountID),
+				chatgptAccountID:      firstNonEmpty(chatGPTAccountID, accID),
 				planType:              planType,
 				expiresAt:             expiresAt,
 				codex7DUsedPercent:    strings.TrimSpace(entry.Codex7DUsedPercent.String()),
@@ -4656,6 +4682,8 @@ func (h *Handler) ImportAccounts(c *gin.Context) {
 		h.importAccountsJSONPreferAT(c, proxyURL, allowDuplicate, customHeaders)
 	case "at_txt":
 		h.importAccountsATTXT(c, proxyURL, allowDuplicate, customHeaders)
+	case string(ImportSourceCPA), string(ImportSourceSub2API), string(ImportSourceCockpit), string(ImportSource9Router), string(ImportSourceCodex), string(ImportSourceAxonHub), string(ImportSourceCodexManager):
+		h.importAccountsExplicitJSON(c, ImportSource(format), proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
 	default:
 		h.importAccountsTXT(c, proxyURL, allowDuplicate, customHeaders)
 	}
@@ -4738,8 +4766,24 @@ func importTokensFromTextFiles(files []uploadedImportFile, makeToken func(string
 	return tokens
 }
 
+// importAccountsExplicitJSON 按明确来源格式解析，避免不同导出器互相误判。
+func (h *Handler) importAccountsExplicitJSON(c *gin.Context, source ImportSource, proxyURL string, allowDuplicate bool, customHeaders map[string]string) {
+	files, err := readUploadedImportFiles(c)
+	if err != nil { writeError(c, http.StatusBadRequest, err.Error()); return }
+	var tokens []importToken
+	for _, file := range files {
+		records, parseErr := ParseExplicitImportJSON(source, file.data)
+		if parseErr != nil { writeError(c, http.StatusBadRequest, fmt.Sprintf("文件 %s: %s", file.name, parseErr.Error())); return }
+		for _, record := range records {
+			tokens = append(tokens, importToken{refreshToken: record.RefreshToken, sessionToken: record.SessionToken, accessToken: record.AccessToken, idToken: record.IDToken, name: record.Name, email: record.Email, accountID: record.AccountID, chatgptAccountID: record.WorkspaceID, planType: record.PlanType, expiresAt: record.ExpiresAt})
+		}
+	}
+	if len(tokens) == 0 { writeError(c, http.StatusBadRequest, "文件中未找到有效凭证"); return }
+	h.importAccountsCommon(c, tokens, proxyURL, allowDuplicate, customHeaders)
+}
+
 // importAccountsTXT 通过 TXT 文件导入（每行一个 RT）
-func (h *Handler) importAccountsTXT(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+func (h *Handler) importAccountsTXT((c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
 	files, err := readUploadedImportFiles(c)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
